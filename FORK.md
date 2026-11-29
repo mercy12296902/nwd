@@ -47,7 +47,7 @@ A small command line tool on top of the library:
   level, category, family or path), converts to metres, shifts to an origin and a ground level, groups meshes by module, model file,
   level, category and material, and writes raw float32 vertices / uint32 indices per group with a `groups.json` manifest. Rules under
   `markers` (a map from a name prefix such as `LGT_Point` or `VEG_Tree` to rules; `lights` is shorthand for `LGT_Point`) drop the
-  geometry of those elements and write one entry per element to `markers.json`: prefix, labels, position (centre of the bounding box
+  geometry of those elements (unless a `drop` rule removes them entirely) and write one entry per element to `markers.json`: prefix, labels, position (centre of the bounding box
   in plan, bottom in height) and bounding-box size. Rules under `ground` put kept meshes in the Ground module.
 
 See the header of `tools/nwdtool/Program.cs` for the `keep.json` format.

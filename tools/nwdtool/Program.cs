@@ -14,9 +14,9 @@
 //       keep.json（模型按 skill 写）：
 //         { "depth":  {…},                             同上，省略即 Revit 的层级
 //           "keep":   [ {"file": 正则, "level": 正则, "category": 正则, "family": 正则, "path": 正则}, … ]   字段可省，省略即任意
-//           "drop":   [ 同上 ],                        在 keep 之后再排除
+//           "drop":   [ 同上 ],                        最先排除：命中的不出几何、也不出标记
 //           "markers": { "<前缀>": [ 同上 ], … },        只输出位置标记，不输出几何；前缀即 Blender 空物体名的前缀，
-//                                                      如 "LGT_Point"（灯位）、"VEG_Tree"（植被），按 keep.json 里出现的先后匹配
+//                                                      如 "LGT_Point"（灯位）、"VEG_Tree"（植被），按 keep.json 里出现的先后匹配；不需要命中 keep
 //           "lights": [ 同上 ],                        等于 markers 的 "LGT_Point"（旧写法）
 //           "ground": [ 同上 ],                        保留下来的这些归到 Ground 模块（场地、地形），其余归 Main
 //           "unit_m": 0.3048,                          文档长度单位换成米（省略时按 inventory 的判断）
@@ -124,6 +124,7 @@ if (args[0] == "export")
     foreach (var m in doc.Meshes)
     {
         var lb = depth.Labels(Chain(m.Node));
+        if (Hit(dRules, lb)) { dropTris += m.TriangleCount; dropN++; continue; }   // drop 整个去掉，连标记也不出
         var mr = mRules.FirstOrDefault(r => Hit(r.R, lb));
         if (mr.Prefix is not null)
         {
@@ -140,7 +141,7 @@ if (args[0] == "export")
             else { markSeen[el] = marks.Count; marks.Add((mr.Prefix, lb, bb0)); }
             dropTris += m.TriangleCount; dropN++; continue;
         }
-        if (!Hit(kRules, lb) || Hit(dRules, lb)) { dropTris += m.TriangleCount; dropN++; continue; }
+        if (!Hit(kRules, lb)) { dropTris += m.TriangleCount; dropN++; continue; }
         kept.Add((m, lb)); keepTris += m.TriangleCount;
         var bb = m.GetWorldBoundingBox();
         x0 = Math.Min(x0, bb.Min.X * u); y0 = Math.Min(y0, bb.Min.Y * u); x1 = Math.Max(x1, bb.Max.X * u); y1 = Math.Max(y1, bb.Max.Y * u);
