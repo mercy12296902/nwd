@@ -15,14 +15,17 @@
 //         { "depth":  {…},                             同上，省略即 Revit 的层级
 //           "keep":   [ {"file": 正则, "level": 正则, "category": 正则, "family": 正则, "path": 正则}, … ]   字段可省，省略即任意
 //           "drop":   [ 同上 ],                        在 keep 之后再排除
-//           "lights": [ 同上 ],                        只输出位置（灯位），不输出几何
+//           "markers": { "<前缀>": [ 同上 ], … },        只输出位置标记，不输出几何；前缀即 Blender 空物体名的前缀，
+//                                                      如 "LGT_Point"（灯位）、"VEG_Tree"（植被），按 keep.json 里出现的先后匹配
+//           "lights": [ 同上 ],                        等于 markers 的 "LGT_Point"（旧写法）
 //           "ground": [ 同上 ],                        保留下来的这些归到 Ground 模块（场地、地形），其余归 Main
 //           "unit_m": 0.3048,                          文档长度单位换成米（省略时按 inventory 的判断）
 //           "origin": [x, y],                          世界坐标原点（米）；省略时取保留部分包围盒的中心
 //           "ground_z": 0 }                            地面标高（米），导出后 z = 原 z − ground_z
 //       正则整段匹配、不区分大小写；path 匹配用 " > " 连起来的整条祖先路径（不含根）。
 //       输出：groups.json（每组：模块、楼层、类别、模型文件、材质名和颜色、顶点和三角形数、数据文件名）、
-//             g_<n>.bin（float32 顶点 xyz 米，Z 向上，接 uint32 三角形索引）、lights.json、export_report.json
+//             g_<n>.bin（float32 顶点 xyz 米，Z 向上，接 uint32 三角形索引）、
+//             markers.json（每个构件一条：prefix、楼层、类别、族、pos = 包围盒水平中心和底面，size = 包围盒长宽高，米）、export_report.json
 //       同一（模型文件、楼层、类别、材质）合成一组，减少物体数；每组顶点上限约 400 万，超出就拆成下一组。
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -94,10 +97,18 @@ if (args[0] == "export")
     var keep = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement;
     var depth = Depth.From(keep.TryGetProperty("depth", out var dj) ? dj : null);
     string outDir = args[3]; Directory.CreateDirectory(outDir);
-    List<Dictionary<string, Regex>> Rules(string name) => keep.TryGetProperty(name, out var a)
-        ? a.EnumerateArray().Select(r => r.EnumerateObject().Where(p => !p.Name.StartsWith('_'))
-            .ToDictionary(p => p.Name, p => new Regex("^(?:" + p.Value.GetString() + ")$", RegexOptions.IgnoreCase))).ToList() : [];
-    var kRules = Rules("keep"); var dRules = Rules("drop"); var lRules = Rules("lights"); var gRules = Rules("ground");
+    List<Dictionary<string, Regex>> Rules(JsonElement a) => a.EnumerateArray().Select(r => r.EnumerateObject().Where(p => !p.Name.StartsWith('_'))
+            .ToDictionary(p => p.Name, p => new Regex("^(?:" + p.Value.GetString() + ")$", RegexOptions.IgnoreCase))).ToList();
+    List<Dictionary<string, Regex>> RulesOf(string name) => keep.TryGetProperty(name, out var a) ? Rules(a) : [];
+    var kRules = RulesOf("keep"); var dRules = RulesOf("drop"); var gRules = RulesOf("ground");
+    var mRules = new List<(string Prefix, List<Dictionary<string, Regex>> R)>();
+    if (keep.TryGetProperty("markers", out var mk))
+        foreach (var p in mk.EnumerateObject().Where(p => !p.Name.StartsWith('_')))
+        {
+            if (!Regex.IsMatch(p.Name, "^[A-Za-z]+_[A-Za-z0-9]+$")) { Console.Error.WriteLine($"markers 的前缀要写成 <类>_<种>，如 VEG_Tree：{p.Name}"); return 2; }
+            mRules.Add((p.Name, Rules(p.Value)));
+        }
+    if (keep.TryGetProperty("lights", out var lj)) mRules.Add(("LGT_Point", Rules(lj)));
     static bool Hit(List<Dictionary<string, Regex>> rules, Lb x) => rules.Any(r =>
         (!r.TryGetValue("file", out var a) || a.IsMatch(x.File)) && (!r.TryGetValue("level", out var b) || b.IsMatch(x.Level)) &&
         (!r.TryGetValue("category", out var c) || c.IsMatch(x.Category)) && (!r.TryGetValue("family", out var d) || d.IsMatch(x.Family)) &&
@@ -106,16 +117,27 @@ if (args[0] == "export")
     double gz = keep.TryGetProperty("ground_z", out var g) ? g.GetDouble() : 0;
 
     // 第一遍：分类、算保留部分的范围
-    var kept = new List<(NwcMesh M, Lb L)>(); var lights = new List<(Lb L, BoundingBox3d B)>();
+    var kept = new List<(NwcMesh M, Lb L)>(); var marks = new List<(string P, Lb L, BoundingBox3d B)>();
     double x0 = double.MaxValue, y0 = double.MaxValue, x1 = double.MinValue, y1 = double.MinValue;
     long dropTris = 0, keepTris = 0; int dropN = 0;
-    var lightSeen = new HashSet<NwcNode>();
+    var markSeen = new Dictionary<NwcNode, int>();
     foreach (var m in doc.Meshes)
     {
         var lb = depth.Labels(Chain(m.Node));
-        if (Hit(lRules, lb))
+        var mr = mRules.FirstOrDefault(r => Hit(r.R, lb));
+        if (mr.Prefix is not null)
         {
-            var el = m.Node?.Element ?? m.Node; if (el is not null && lightSeen.Add(el)) lights.Add((lb, m.GetWorldBoundingBox()));
+            // 一个构件的几个网格合成一个标记，包围盒取并集
+            var el = m.Node?.Element ?? m.Node; var bb0 = m.GetWorldBoundingBox();
+            if (el is null) { /* 没有所属节点，不出标记 */ }
+            else if (markSeen.TryGetValue(el, out var k))
+            {
+                var B = marks[k].B;
+                marks[k] = (marks[k].P, marks[k].L, new BoundingBox3d(
+                    new Vector3d(Math.Min(B.Min.X, bb0.Min.X), Math.Min(B.Min.Y, bb0.Min.Y), Math.Min(B.Min.Z, bb0.Min.Z)),
+                    new Vector3d(Math.Max(B.Max.X, bb0.Max.X), Math.Max(B.Max.Y, bb0.Max.Y), Math.Max(B.Max.Z, bb0.Max.Z))));
+            }
+            else { markSeen[el] = marks.Count; marks.Add((mr.Prefix, lb, bb0)); }
             dropTris += m.TriangleCount; dropN++; continue;
         }
         if (!Hit(kRules, lb) || Hit(dRules, lb)) { dropTris += m.TriangleCount; dropN++; continue; }
@@ -151,15 +173,17 @@ if (args[0] == "export")
         if (gr.V.Count / 3 > 4_000_000) Flush(key);
     }
     foreach (var key in cur.Keys.ToList()) Flush(key);
-    // 灯位：构件包围盒的水平中心、底面高度
-    var lightOut = lights.Select(x => new { level = x.L.Level, family = x.L.Family,
-        pos = new[] { Math.Round((x.B.Min.X + x.B.Max.X) / 2 * u - ox, 3), Math.Round((x.B.Min.Y + x.B.Max.Y) / 2 * u - oy, 3), Math.Round(x.B.Min.Z * u - gz, 3) } }).ToList();
+    // 位置标记：构件包围盒的水平中心、底面高度，和包围盒尺寸
+    var markOut = marks.Select(x => new { prefix = x.P, level = x.L.Level, category = x.L.Category, family = x.L.Family,
+        pos = new[] { Math.Round((x.B.Min.X + x.B.Max.X) / 2 * u - ox, 3), Math.Round((x.B.Min.Y + x.B.Max.Y) / 2 * u - oy, 3), Math.Round(x.B.Min.Z * u - gz, 3) },
+        size = new[] { Math.Round((x.B.Max.X - x.B.Min.X) * u, 3), Math.Round((x.B.Max.Y - x.B.Min.Y) * u, 3), Math.Round((x.B.Max.Z - x.B.Min.Z) * u, 3) } }).ToList();
+    var markCount = markOut.GroupBy(x => x.prefix).ToDictionary(g => g.Key, g => g.Count());
     File.WriteAllText(Path.Combine(outDir, "groups.json"), JsonSerializer.Serialize(new { unit_m = u, origin_m = new[] { ox, oy }, ground_z_m = gz, depth = depth.ToJson(), groups }, opts));
-    File.WriteAllText(Path.Combine(outDir, "lights.json"), JsonSerializer.Serialize(lightOut, opts));
-    var rep = new { kept_meshes = kept.Count, kept_triangles = keepTris, dropped_meshes = dropN, dropped_triangles = dropTris, groups = gi, lights = lightOut.Count,
+    File.WriteAllText(Path.Combine(outDir, "markers.json"), JsonSerializer.Serialize(markOut, opts));
+    var rep = new { kept_meshes = kept.Count, kept_triangles = keepTris, dropped_meshes = dropN, dropped_triangles = dropTris, groups = gi, markers = markCount,
         extent_m = new[] { Math.Round(x1 - x0, 2), Math.Round(y1 - y0, 2) } };
     File.WriteAllText(Path.Combine(outDir, "export_report.json"), JsonSerializer.Serialize(rep, opts));
-    Console.WriteLine($"保留 {kept.Count} 个网格 {keepTris / 1e4:F1} 万面，删 {dropN} 个 {dropTris / 1e4:F1} 万面，分 {gi} 组，灯位 {lightOut.Count}，范围 {x1 - x0:F1}×{y1 - y0:F1} m");
+    Console.WriteLine($"保留 {kept.Count} 个网格 {keepTris / 1e4:F1} 万面，删 {dropN} 个 {dropTris / 1e4:F1} 万面，分 {gi} 组，标记 {(markCount.Count == 0 ? "0" : string.Join("、", markCount.Select(kv => $"{kv.Key} {kv.Value}")))}，范围 {x1 - x0:F1}×{y1 - y0:F1} m");
     return 0;
 }
 Console.Error.WriteLine("命令只有 inventory / export"); return 2;
